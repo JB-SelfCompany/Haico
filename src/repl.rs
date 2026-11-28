@@ -628,10 +628,13 @@ pub(crate) async fn run(config: Config) -> Result<()> {
     probe_window(&mut agent).await;
     if resume_requested {
         match agent.resume() {
-            Ok(restored) => outln!(
-                "Resumed {} message(s) from {} (model then: {}).",
-                restored.messages, restored.saved_at, restored.model
-            ),
+            Ok(restored) => {
+                replay(&agent.messages, &agent.prompts);
+                outln!(
+                    "Resumed {} message(s) from {} (model then: {}).",
+                    restored.messages, restored.saved_at, restored.model
+                )
+            }
             Err(e) => outln!("Could not resume: {:#}. Starting fresh.", e),
         }
     } else if agent.has_saved_session() {
@@ -1755,13 +1758,96 @@ async fn resume(agent: &mut Agent, io: &mut TerminalIo) -> bool {
         None => agent.resume(),
     };
     match resumed {
-        Ok(restored) => outln!(
-            "Resumed {} message(s) from {} (model then: {}).\n",
-            restored.messages, restored.saved_at, restored.model
-        ),
+        Ok(restored) => {
+            replay(&agent.messages, &agent.prompts);
+            outln!(
+                "Resumed {} message(s) from {} (model then: {}).\n",
+                restored.messages, restored.saved_at, restored.model
+            )
+        }
         Err(e) => outln!("Could not resume: {:#}. The conversation is empty.\n", e),
     }
     true
+}
+
+// A prompt longer than this shows its first line, with the rest folded behind it. What is
+// shown is what was typed, but for a conversation saved before that was kept it is read back
+// from the message, where an attached `@file` travels too, and printing it whole would bury
+// the conversation under the files it read.
+const REPLAY_USER_LINES: usize = 20;
+
+/// Put a resumed conversation back on screen, so it reads as though it had never been left:
+/// each prompt as it was typed, then the rest as the presenter drew it live, from the events
+/// it would have been sent. The per-turn timings were never saved, so they are left out
+/// rather than faked, and a tool result is never red: whether the call failed was not saved
+/// either.
+fn replay(messages: &[serde_json::Value], prompts: &[Prompt]) {
+    let history = &messages[history_start(messages)..];
+    if history.is_empty() {
+        return;
+    }
+    let mut presenter = Presenter::new();
+    // Results already shown under their call, by place; only a result with no call left
+    // above it (a history trimmed by compaction) is shown where it stands.
+    let mut shown_results = std::collections::HashSet::new();
+    for (at, message) in history.iter().enumerate() {
+        match message["role"].as_str() {
+            Some("user") if is_notes(message) => {
+                let note = "[compacted earlier: the notes stand in for what came before]".to_string();
+                presenter.show(Notice::Compacted(note).into())
+            }
+            Some("user") => {
+                // No prompt for it: haico said it in the user's voice (a timer, a nudge after
+                // compaction), and it was never on screen as a prompt.
+                let Some(typed) = prompts.iter().find(|p| p.at == at).map(|p| p.text.clone()) else {
+                    continue;
+                };
+                outln!();
+                match typed.lines().next() {
+                    Some(first) if typed.lines().count() > REPLAY_USER_LINES => {
+                        out::foldable(&echo_message(PROMPT, first), &typed)
+                    }
+                    _ => outln!("{}", echo_message(PROMPT, &typed)),
+                }
+            }
+            Some("assistant") => {
+                presenter.show(AgentEvent::ReplyStart);
+                if let Some(thinking) = reasoning_text(message) {
+                    presenter.show(AgentEvent::ReasoningChunk(thinking.to_string()));
+                }
+                let text = message_text(message);
+                if !text.trim().is_empty() {
+                    presenter.show(AgentEvent::ReplyChunk(text.trim().to_string()));
+                }
+                presenter.show(AgentEvent::ReplyEnd);
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    let arguments = call["function"]["arguments"]
+                        .as_str()
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    let name = call["function"]["name"].as_str().unwrap_or("").to_string();
+                    presenter.show(AgentEvent::ToolStarted { name, arguments, announced: false });
+                    // Among the replies right after this message only: some servers number every
+                    // turn's calls from `call_0`, so a later reply can carry the same id.
+                    let id = &call["id"];
+                    let result = history[at + 1..]
+                        .iter()
+                        .enumerate()
+                        .take_while(|(_, m)| m["role"] == "tool")
+                        .find(|(_, m)| !id.is_null() && m["tool_call_id"] == *id);
+                    if let Some((offset, result)) = result {
+                        presenter.show(AgentEvent::ToolResult { text: message_text(result), failed: false });
+                        shown_results.insert(at + 1 + offset);
+                    }
+                }
+            }
+            Some("tool") if !shown_results.contains(&at) => {
+                presenter.show(AgentEvent::ToolResult { text: message_text(message), failed: false })
+            }
+            _ => {}
+        }
+    }
+    outln!();
 }
 
 // When a conversation was saved, as the `/resume` list shows it.
@@ -1829,6 +1915,94 @@ mod tests {
         conversation.first_prompt.clear();
         conversation.saved_at = "yesterday".to_string();
         assert_eq!(conversation_row(&conversation), "yesterday · 4 prompt(s) · (no text)");
+    }
+
+    #[test]
+    fn a_resumed_conversation_is_shown_again_with_prompts_answers_and_folded_tool_results() {
+        use serde_json::json;
+        let messages = vec![
+            json!({"role": "system", "content": "the prompt"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "look here"},
+                {"type": "image_url", "image_url": {"url": "data:"}},
+            ]}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "function": {"name": "read", "arguments": "{\"file_path\":\"src/main.rs\"}"}},
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "first line\nsecond line"}),
+            json!({"role": "assistant", "content": "Fixed **it**."}),
+        ];
+        let _capture = out::capture_guard();
+        out::start_capture();
+        replay(&messages, &prompts_for(&messages[1..]));
+        let shown = strip_ansi(&out::take_capture());
+        assert!(!shown.contains("the prompt"), "got: {shown:?}");
+        assert!(shown.contains("look here") && shown.contains("[an image]"), "got: {shown:?}");
+        assert!(shown.contains("src/main.rs"), "got: {shown:?}");
+        assert!(shown.contains("first line") && !shown.contains("second line"), "got: {shown:?}");
+        assert!(shown.contains("● Fixed it."), "got: {shown:?}");
+    }
+
+    #[test]
+    fn a_resumed_conversation_shows_prompts_as_typed_and_each_result_under_its_call() {
+        use serde_json::json;
+        let messages = vec![
+            json!({"role": "user", "content": "# Skill: brainstorming\n\nDirectory: x\n\n---\n\nlong instructions"}),
+            json!({"role": "assistant", "content": "", "reasoning_content": "let me look", "tool_calls": [
+                {"id": "c1", "function": {"name": "ls", "arguments": "{\"path\":\"one\"}"}},
+                {"id": "c2", "function": {"name": "ls", "arguments": "{\"path\":\"two\"}"}},
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "result one"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "result two"}),
+            json!({"role": "user", "content": "A timer you set has fired."}),
+        ];
+        let prompts = vec![Prompt { at: 0, text: "/brainstorming plan the rewrite".to_string() }];
+        let _capture = out::capture_guard();
+        out::start_capture();
+        replay(&messages, &prompts);
+        let shown = strip_ansi(&out::take_capture());
+        assert!(shown.contains("/brainstorming plan the rewrite"), "got: {shown:?}");
+        assert!(!shown.contains("long instructions"), "got: {shown:?}");
+        assert!(!shown.contains("A timer"), "haico's own message shown as a prompt: {shown:?}");
+        assert!(shown.contains("○ let me look"), "the reasoning is not drawn as it is live: {shown:?}");
+        let order: Vec<usize> =
+            ["one", "result one", "two", "result two"].iter().map(|s| shown.find(s).unwrap()).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "results not under their calls: {shown:?}");
+    }
+
+    #[test]
+    fn a_resumed_conversation_says_where_it_was_compacted() {
+        use serde_json::json;
+        let messages = vec![
+            json!({
+                "role": "user",
+                "content": "The task, as it was given:\n\nfix it\n\nNotes from the conversation so far:\n\nGoal: x",
+            }),
+            json!({"role": "assistant", "content": "Understood."}),
+        ];
+        let _capture = out::capture_guard();
+        out::start_capture();
+        replay(&messages, &[]);
+        let shown = strip_ansi(&out::take_capture());
+        assert!(shown.contains("compacted") && !shown.contains("Goal: x"), "got: {shown:?}");
+    }
+
+    #[test]
+    fn a_resumed_conversation_with_odd_messages_is_shown_without_panicking() {
+        use serde_json::json;
+        let _capture = out::capture_guard();
+        out::start_capture();
+        replay(&[], &[]);
+        replay(&[json!({"role": "system", "content": "only the prompt"})], &[]);
+        assert_eq!(out::take_capture(), "");
+        out::start_capture();
+        replay(&[
+            json!({"role": "user", "content": null}),
+            json!({"role": "assistant", "content": null, "tool_calls": "not a list"}),
+            json!({"role": "assistant", "tool_calls": [{"function": {"name": "read", "arguments": "{not json"}}]}),
+            json!("not even an object"),
+        ], &[Prompt { at: 99, text: "nowhere".to_string() }]);
+        assert!(strip_ansi(&out::take_capture()).contains("read"));
     }
 
     #[test]
