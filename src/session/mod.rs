@@ -31,6 +31,61 @@ pub(crate) struct SavedSession {
     pub(crate) messages: Vec<Value>,
     #[serde(default)]
     pub(crate) todos: Vec<TodoItem>,
+    // What the user typed for each of their messages, which is not always what the message
+    // holds: a skill goes in as its instructions and an `@file` as the file. Kept beside the
+    // history, which goes to the server as it is. `None` in a conversation saved before it
+    // was kept, whose prompts are then read back from the history (`prompts_for`); after that
+    // a user message with no prompt is one haico wrote in the user's voice.
+    #[serde(default)]
+    pub(crate) prompts: Option<Vec<Prompt>>,
+}
+
+// One typed message: `at` is its index in the saved history (the system prompt not counted).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct Prompt {
+    pub(crate) at: usize,
+    pub(crate) text: String,
+}
+
+// What was typed for a message saved before haico kept that. A skill can be read back from
+// the heading its instructions start with; anything else is taken as it was sent, which for
+// a message with an `@file` in it includes the file.
+fn typed_from(text: &str) -> String {
+    let Some(name) = text.strip_prefix(crate::skills::HEADING).and_then(|rest| rest.lines().next()) else {
+        return text.to_string();
+    };
+    let args = text.lines().find_map(|line| line.strip_prefix(crate::skills::INVOKED_WITH));
+    match args {
+        Some(args) => format!("/{} {}", name.trim(), args.trim()),
+        None => format!("/{}", name.trim()),
+    }
+}
+
+// The prompts of a conversation saved before they were kept: every user message but the
+// notes of a compaction, read back as well as `typed_from` can.
+pub(crate) fn prompts_for(history: &[Value]) -> Vec<Prompt> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "user" && !is_notes(m))
+        .map(|(at, m)| Prompt { at, text: typed_from(&message_text(m)) })
+        .collect()
+}
+
+// The prompts again after compaction, which leaves the history as one message of notes and,
+// after it, the recent rounds as they were: an unchanged suffix of the history before, which
+// was `old_len` long. A prompt in that suffix moves up by what the history shrank; one before
+// it went into the notes. With no rounds kept, the one message after the notes is the
+// assistant's, so no prompt lands on it.
+pub(crate) fn prompts_after(prompts: Vec<Prompt>, old_len: usize, history: &[Value]) -> Vec<Prompt> {
+    prompts
+        .into_iter()
+        .filter_map(|p| {
+            let at = (p.at + history.len()).checked_sub(old_len).filter(|&at| at > 0)?;
+            history.get(at).filter(|m| m["role"] == "user")?;
+            Some(Prompt { at, text: p.text })
+        })
+        .collect()
 }
 
 
@@ -183,7 +238,7 @@ pub(crate) fn set_system_message(messages: &mut Vec<Value>, content: Option<&str
 // whole or not at all. The error is returned rather than dropped, so a session that is
 // not being saved is something the user hears about before they need it.
 
-pub(crate) fn save_session(path: &std::path::Path, messages: &[Value], model: &str, todos: &[TodoItem]) -> Result<()> {
+pub(crate) fn save_session(path: &std::path::Path, messages: &[Value], model: &str, todos: &[TodoItem], prompts: &[Prompt]) -> Result<()> {
     // Skip the system prompt: it is rebuilt on load.
     let Some(rest) = messages.get(history_start(messages)..) else { return Ok(()) };
 
@@ -196,6 +251,7 @@ pub(crate) fn save_session(path: &std::path::Path, messages: &[Value], model: &s
         saved_at: chrono::Local::now().to_rfc3339(),
         messages: rest.to_vec(),
         todos: todos.to_vec(),
+        prompts: Some(prompts.iter().filter(|p| p.at < rest.len()).cloned().collect()),
     };
 
     let json = serde_json::to_string(&session).context("could not serialize the session")?;
@@ -894,7 +950,7 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
             status: "pending".to_string(),
         }];
 
-        save_session(&path, &messages, "some-model", &todos).unwrap();
+        save_session(&path, &messages, "some-model", &todos, &[]).unwrap();
         let restored = load_session(&path).unwrap();
 
         // The system prompt is rebuilt on load, so the saved one must not come back — it
@@ -943,6 +999,71 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
         let _ = std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn typed_prompts_are_saved_beside_the_history_and_optional_on_load() {
+        use crate::session::{load_session, save_session, Prompt};
+        let dir = crate::testutil::TempDir::new("session-prompts");
+        let path = dir.join("conversation.json");
+        let messages = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": "# Skill: review\n..."}),
+        ];
+        let prompts = vec![
+            Prompt { at: 0, text: "/review".to_string() },
+            // Past the end of the history (a turn undone, say): not saved.
+            Prompt { at: 5, text: "gone".to_string() },
+        ];
+        save_session(&path, &messages, "m", &[], &prompts).unwrap();
+        assert_eq!(load_session(&path).unwrap().prompts, Some(vec![Prompt { at: 0, text: "/review".to_string() }]));
+
+        // A session written before prompts were kept loads with none.
+        let mut raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("prompts");
+        std::fs::write(&path, raw.to_string()).unwrap();
+        assert_eq!(load_session(&path).unwrap().prompts, None);
+    }
+
+    #[test]
+    fn prompts_follow_their_messages_through_a_compaction() {
+        use crate::session::{prompts_after, Prompt};
+        let user = |text: &str| json!({"role": "user", "content": text});
+        let assistant = json!({"role": "assistant", "content": "ok"});
+        let prompts = || vec![
+            Prompt { at: 0, text: "first".to_string() },
+            Prompt { at: 2, text: "second".to_string() },
+            Prompt { at: 4, text: "third".to_string() },
+            Prompt { at: 6, text: "past the end".to_string() },
+        ];
+        // Six messages before; the last three kept after the notes, so "third" moved from 4 to 2
+        // and the other two went into the notes.
+        let history = vec![user("notes"), assistant.clone(), user("third"), assistant.clone()];
+        assert_eq!(prompts_after(prompts(), 6, &history), vec![Prompt { at: 2, text: "third".to_string() }]);
+        // No rounds kept: the notes and the assistant's reply to them, which no prompt lands on.
+        assert!(prompts_after(prompts(), 6, &[user("notes"), assistant.clone()]).is_empty());
+        assert!(prompts_after(prompts(), 5, &[user("notes"), assistant]).is_empty());
+    }
+
+    #[test]
+    fn the_prompts_of_an_old_conversation_are_read_back_from_its_history() {
+        use crate::session::{prompts_for, Prompt};
+        use crate::skills::{HEADING, INVOKED_WITH};
+        let history = vec![
+            json!({"role": "user", "content": format!("{}review\n\n{}src/main.rs\n\n---\n\nbody", HEADING, INVOKED_WITH)}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url"}]}),
+            json!({"role": "user", "content": format!("{}init\n\nbody", HEADING)}),
+            json!({"role": "user", "content": "Notes from the conversation so far:\n\nGoal: x"}),
+        ];
+        assert_eq!(
+            prompts_for(&history),
+            vec![
+                Prompt { at: 0, text: "/review src/main.rs".to_string() },
+                Prompt { at: 2, text: "look\n[an image]".to_string() },
+                Prompt { at: 3, text: "/init".to_string() },
+            ]
+        );
+    }
 
     #[test]
     fn session_paths_are_per_directory() {
@@ -1043,7 +1164,7 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
         let dir = scratch("unsaveable", "").parent().unwrap().join("unsaveable-session.json");
         std::fs::create_dir_all(&dir).unwrap();
         let messages = vec![json!({"role": "user", "content": "hi"})];
-        assert!(save_session(&dir, &messages, "m", &[]).is_err());
+        assert!(save_session(&dir, &messages, "m", &[], &[]).is_err());
         // …and leaves no temporary behind.
         let leftovers = std::fs::read_dir(dir.parent().unwrap())
             .unwrap()

@@ -453,6 +453,14 @@ fn original_task(messages: &[Value]) -> Option<String> {
     (!task.is_empty()).then(|| crate::util::truncate_middle(task, MAX_TASK_BYTES))
 }
 
+/// Whether `message` is the one a compaction put in place of the history it replaced.
+pub(crate) fn is_notes(message: &Value) -> bool {
+    let text = message_text(message);
+    text.starts_with(TASK_HEADER)
+        || text.starts_with(FACTS_HEADER.trim_start())
+        || text.starts_with(NOTES_HEADER.trim_start())
+}
+
 /// Whether the compactor wrote notes, not more transcript: the two headings the work cannot do
 /// without, and none of the transcript's own call lines.
 fn notes_look_like_notes(notes: &str) -> bool {

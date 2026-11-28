@@ -781,7 +781,13 @@ pub(crate) async fn run(config: Config) -> Result<()> {
         let job = match slash_command(&mut agent, &mut io, &mut cwd, input).await {
             Next::Exit => break,
             Next::Prompt => continue,
-            Next::Run(job) => job,
+            Next::Run(job) => {
+                // The line as typed, for the turn to keep beside the message it turns into.
+                if matches!(job, Job::Turn { .. }) {
+                    agent.typed_next = Some(input.to_string());
+                }
+                job
+            }
         };
         drive(&mut agent, &mut io, job).await;
     }

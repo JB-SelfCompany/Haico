@@ -126,6 +126,8 @@ pub(crate) async fn run(config: Config, task: String) -> Result<i32> {
     // is the same paragraph on every run, and the log is read for what was asked.
     let mut echoed = crate::input::echo(crate::input::PROMPT, task.trim());
     let mut follow_ups = 0;
+    // The task as the echo shows it, which is how a resumed conversation shows it too.
+    agent.typed_next = Some(task.trim().to_string());
     let code = loop {
         outln!("{}", echoed);
         let ended = drive(&mut agent, &input).await;
