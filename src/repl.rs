@@ -1019,7 +1019,7 @@ fn print_repl_help() {
     outln!();
     outln!("In a message:  write @path to send the file with it — relative or absolute,");
     outln!("               and a file outside the workspace comes into reach with it.");
-    outln!("               Tab after @ completes the path.");
+    outln!("               @dir sends the directory's listing; Tab completes the path.");
     outln!("               A PNG, JPEG, GIF or WEBP goes as a picture, for a model that");
     outln!("               can see one; a model that cannot will say so.");
     outln!("At the prompt: up/down for history, Shift+Enter for another line,");
