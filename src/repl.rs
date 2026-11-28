@@ -985,7 +985,7 @@ async fn slash_command(agent: &mut Agent, io: &mut TerminalIo, cwd: &mut PathBuf
         Cmd::Reasoning => reasoning_command(agent, rest),
         Cmd::Compact => return Next::Run(Job::Compact),
         Cmd::Resume => {
-            if resume(agent) {
+            if resume(agent, io).await {
                 return session_start_job(agent, "resume");
             }
         }
@@ -1695,13 +1695,54 @@ fn reasoning_command(agent: &mut Agent, rest: &str) {
     }
 }
 
+/// One line of the `/resume` list. A first message with no text (an image) gets a placeholder,
+/// so the row is never blank.
+fn conversation_row(conversation: &Conversation) -> String {
+    let when = saved_when(&conversation.saved_at);
+    let prompt = conversation.first_prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prompt = match prompt.chars().count() {
+        0 => "(no text)".to_string(),
+        1..=60 => prompt,
+        _ => format!("{}…", prompt.chars().take(59).collect::<String>()),
+    };
+    format!("{} · {} prompt(s) · {}", when, conversation.prompt_count, prompt)
+}
+
 /// `/resume`. Returns whether the history was replaced, which is when the `SessionStart`
 /// hooks run again.
-fn resume(agent: &mut Agent) -> bool {
-    if !agent.has_saved_session() {
-        outln!("No saved conversation for this directory.\n");
+async fn resume(agent: &mut Agent, io: &mut TerminalIo) -> bool {
+    // Every file is read whole, and one with pictures in it runs to megabytes.
+    let (conversations, unreadable) = tokio::task::spawn_blocking(list_conversations).await.unwrap_or_default();
+    if unreadable > 0 {
+        outln!("{} saved conversation(s) could not be read and are not listed.", unreadable);
+    }
+    if conversations.is_empty() {
+        if unreadable == 0 {
+            outln!("No saved conversation for this directory.");
+        }
+        outln!();
         return false;
     }
+    let mut rows: Vec<String> = conversations.iter().map(conversation_row).collect();
+    // The picker hands back the row's text, so identical rows would be indistinguishable.
+    if (1..rows.len()).any(|i| rows[..i].contains(&rows[i])) {
+        rows = rows.iter().enumerate().map(|(i, row)| format!("{}. {}", i + 1, row)).collect();
+    }
+    // With no terminal to choose in, the newest, as `--resume` takes it.
+    let chosen = match io.keys.as_mut() {
+        Some(keys) => match select_interactive(keys, "conversation", rows.clone(), 0).await {
+            Ok(row) => Some(row),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    let path = match chosen {
+        Some(row) => match rows.iter().position(|r| *r == row) {
+            Some(index) => Some(conversations[index].path.clone()),
+            None => return false,
+        },
+        None => None,
+    };
     // Dropped through `clear` rather than by emptying the history here: what goes with a
     // conversation and what survives it is the core's business, and a second answer to that
     // question in the frontend is the one that would drift. The screen goes with it for
@@ -1709,7 +1750,11 @@ fn resume(agent: &mut Agent) -> bool {
     // in the history.
     out::clear_screen();
     let _ = agent.clear();
-    match agent.resume() {
+    let resumed = match &path {
+        Some(path) => agent.resume_from(path),
+        None => agent.resume(),
+    };
+    match resumed {
         Ok(restored) => outln!(
             "Resumed {} message(s) from {} (model then: {}).\n",
             restored.messages, restored.saved_at, restored.model
@@ -1717,6 +1762,14 @@ fn resume(agent: &mut Agent) -> bool {
         Err(e) => outln!("Could not resume: {:#}. The conversation is empty.\n", e),
     }
     true
+}
+
+// When a conversation was saved, as the `/resume` list shows it.
+fn saved_when(saved_at: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(saved_at) {
+        Ok(t) => t.format("%Y-%m-%d %H:%M").to_string(),
+        Err(_) => saved_at.to_string(),
+    }
 }
 
 fn clear(agent: &mut Agent) {
@@ -1759,6 +1812,24 @@ struct TerminalIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_row_is_time_count_and_prompt() {
+        let mut conversation = Conversation {
+            path: PathBuf::new(),
+            saved_at: "2026-11-27T10:05:33+03:00".to_string(),
+            prompt_count: 4,
+            first_prompt: "fix the build".to_string(),
+        };
+        assert_eq!(conversation_row(&conversation), "2026-11-27 10:05 · 4 prompt(s) · fix the build");
+        conversation.first_prompt = "fix\n  the build".to_string();
+        assert_eq!(conversation_row(&conversation), "2026-11-27 10:05 · 4 prompt(s) · fix the build");
+        conversation.first_prompt = "x".repeat(61);
+        assert_eq!(conversation_row(&conversation), format!("2026-11-27 10:05 · 4 prompt(s) · {}…", "x".repeat(59)));
+        conversation.first_prompt.clear();
+        conversation.saved_at = "yesterday".to_string();
+        assert_eq!(conversation_row(&conversation), "yesterday · 4 prompt(s) · (no text)");
+    }
 
     #[test]
     fn every_command_the_list_offers_runs_something() {

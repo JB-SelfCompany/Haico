@@ -436,7 +436,7 @@ const MAX_TASK_BYTES: usize = 20_000;
 
 /// The first thing the user said, as it was said: from inside an earlier compaction's message
 /// when there was one.
-fn original_task(messages: &[Value]) -> Option<String> {
+pub(crate) fn original_task(messages: &[Value]) -> Option<String> {
     let first = messages[history_start(messages)..].iter().find(|m| m["role"] == "user")?;
     let text = message_text(first);
     let task = match text.strip_prefix(TASK_HEADER) {

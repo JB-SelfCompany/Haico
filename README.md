@@ -385,7 +385,7 @@ need approval of the exact command line.
 | `/timers [cancel [id]]` | List or cancel the model's timers |
 | `/tools` | List the tools and whether each one asks |
 | `/skills`, `/update-skills`, `/<skill> [args]` | List, reload or run skills |
-| `/resume`, `/clear` | Load this directory's saved conversation; start over |
+| `/resume`, `/clear` | Pick one of this directory's saved conversations to load; start over |
 | `/exit` | Leave (Ctrl+D also works) |
 
 Typing `/` opens a list of matching commands and skills above the input box. A mistyped command

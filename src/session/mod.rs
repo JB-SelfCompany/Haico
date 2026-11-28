@@ -179,6 +179,15 @@ pub(crate) fn new_conversation_path() -> Option<PathBuf> {
     Some(new_conversation_path_in(&session_file_path()?.with_extension(""), chrono::Local::now()))
 }
 
+// One saved conversation as the `/resume` list shows it. The first prompt is the task a
+// compaction kept, once the prompts before it went into the notes.
+pub(crate) struct Conversation {
+    pub(crate) path: PathBuf,
+    pub(crate) saved_at: String,
+    pub(crate) prompt_count: usize,
+    pub(crate) first_prompt: String,
+}
+
 // The conversations in the folder beside `legacy`, and `legacy` itself if it is there; none
 // are read.
 fn conversation_files_in(legacy: &std::path::Path) -> Vec<PathBuf> {
@@ -197,6 +206,49 @@ fn conversation_files_in(legacy: &std::path::Path) -> Vec<PathBuf> {
 
 pub(crate) fn conversation_files() -> Vec<PathBuf> {
     session_file_path().map(|legacy| conversation_files_in(&legacy)).unwrap_or_default()
+}
+
+// Every readable conversation of `conversation_files_in`, newest first by the file's time as
+// `newest_conversation` goes, and how many could not be loaded (damaged, or from a newer
+// format). Each one is read whole, so this is for the `/resume` list only.
+fn list_conversations_in(legacy: &std::path::Path) -> (Vec<Conversation>, usize) {
+    let paths = conversation_files_in(legacy);
+    let count = paths.len();
+    let mut loaded: Vec<(PathBuf, SavedSession)> =
+        paths.into_iter().filter_map(|path| Some((path.clone(), load_session(&path).ok()?))).collect();
+    let unreadable = count - loaded.len();
+    // Resumed, the legacy file's conversation went on in a file of its own that starts with the
+    // same history, and only that one is listed.
+    if let Some(at) = loaded.iter().position(|(path, _)| path == legacy) {
+        let old = &loaded[at].1.messages;
+        if loaded.iter().any(|(path, s)| path != legacy && s.messages.starts_with(old)) {
+            loaded.remove(at);
+        }
+    }
+    let modified = |path: &std::path::Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    loaded.sort_by_key(|(path, _)| std::cmp::Reverse(modified(path)));
+    let conversations = loaded
+        .into_iter()
+        .map(|(path, s)| {
+            // For a conversation saved before they were kept, read back as well as they can be.
+            let prompts = s.prompts.unwrap_or_else(|| prompts_for(&s.messages));
+            // A compacted one is titled by its task, and its notes count for the prompts they
+            // stand in for.
+            let compacted = s.messages.first().is_some_and(is_notes);
+            let first_prompt = if compacted {
+                original_task(&s.messages).map(|task| typed_from(&task)).unwrap_or_default()
+            } else {
+                prompts.first().map(|p| p.text.clone()).unwrap_or_default()
+            };
+            let prompt_count = prompts.len() + usize::from(compacted);
+            Conversation { path, saved_at: s.saved_at, prompt_count, first_prompt }
+        })
+        .collect();
+    (conversations, unreadable)
+}
+
+pub(crate) fn list_conversations() -> (Vec<Conversation>, usize) {
+    session_file_path().map(|legacy| list_conversations_in(&legacy)).unwrap_or_default()
 }
 
 // The conversation saved last, by the file's own time rather than by reading every one.
@@ -1131,6 +1183,98 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
         assert_eq!(std::fs::read_to_string(&current).unwrap(), "new");
         let _ = std::fs::remove_file(&legacy);
         let _ = std::fs::remove_file(&current);
+    }
+
+    // Saves `messages` as a session written before the prompts were kept, so its prompts are
+    // read back from the history, with the file's time `age` seconds ago, so the order is not
+    // up to the clock.
+    fn saved_as_before_prompts(path: &std::path::Path, messages: &[Value], age: u64) {
+        save_session(path, messages, "m", &[], &[]).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("prompts");
+        std::fs::write(path, v.to_string()).unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+    }
+
+    fn typed(text: &str) -> Value {
+        json!({"role": "user", "content": text})
+    }
+
+    #[test]
+    fn conversations_list_newest_first_and_include_the_legacy_file() {
+        let tmp = TempDir::new("conversations-list");
+        let dir = tmp.subdir("legacy");
+        let legacy = tmp.join("legacy.json");
+        saved_as_before_prompts(&legacy, &[typed("old")], 400);
+        saved_as_before_prompts(&dir.join("a.json"), &[typed("a")], 300);
+        saved_as_before_prompts(&dir.join("b.json"), &[typed("b\n  two")], 100);
+        saved_as_before_prompts(&dir.join("c.json"), &[typed("c")], 200);
+
+        let (conversations, unreadable) = list_conversations_in(&legacy);
+        let titles: Vec<&str> = conversations.iter().map(|c| c.first_prompt.as_str()).collect();
+        assert_eq!(titles, ["b\n  two", "c", "a", "old"]);
+        assert_eq!(conversations[3].path, legacy);
+        assert_eq!(unreadable, 0);
+    }
+
+    #[test]
+    fn the_legacy_file_is_not_listed_beside_the_conversation_it_went_on_in() {
+        let tmp = TempDir::new("conversations-continued");
+        let dir = tmp.subdir("legacy");
+        let legacy = tmp.join("legacy.json");
+        saved_as_before_prompts(&legacy, &[typed("old")], 200);
+        saved_as_before_prompts(&dir.join("a.json"), &[typed("old"), json!({"role": "assistant", "content": "ok"})], 100);
+        let (conversations, _) = list_conversations_in(&legacy);
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].path, dir.join("a.json"));
+    }
+
+    #[test]
+    fn a_conversation_titled_by_its_text_parts_when_images_were_pasted() {
+        let tmp = TempDir::new("conversations-parts");
+        let dir = tmp.subdir("conversations");
+        let parts = json!([
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "data:x"}},
+            {"type": "text", "text": "here"},
+        ]);
+        let message = json!({"role": "user", "content": parts});
+        let path = dir.join("a.json");
+        saved_as_before_prompts(&path, std::slice::from_ref(&message), 0);
+        let (conversations, _) = list_conversations_in(&tmp.join("conversations.json"));
+        assert_eq!(conversations[0].first_prompt, "look\n[an image]\nhere");
+
+        // A conversation that kept its prompts is titled by what was typed, and counts only those.
+        let prompts = [Prompt { at: 0, text: "look at @shot.png".to_string() }];
+        save_session(&path, &[message, json!({"role": "assistant", "content": "ok"})], "m", &[], &prompts).unwrap();
+        let (conversations, _) = list_conversations_in(&tmp.join("conversations.json"));
+        assert_eq!((conversations[0].first_prompt.as_str(), conversations[0].prompt_count), ("look at @shot.png", 1));
+    }
+
+    #[test]
+    fn a_compacted_conversation_is_titled_by_its_task() {
+        let tmp = TempDir::new("conversations-compacted");
+        let dir = tmp.subdir("conversations");
+        let notes = typed("The task, as it was given:\n\nfix the build\n\nNotes from the conversation so far:\n\nGoal: x");
+        saved_as_before_prompts(&dir.join("a.json"), &[notes, json!({"role": "assistant", "content": "ok"})], 0);
+        let (conversations, _) = list_conversations_in(&tmp.join("conversations.json"));
+        assert_eq!((conversations[0].first_prompt.as_str(), conversations[0].prompt_count), ("fix the build", 1));
+    }
+
+    #[test]
+    fn unreadable_conversations_are_counted_and_not_listed() {
+        let tmp = TempDir::new("conversations-bad");
+        let dir = tmp.subdir("conversations");
+        std::fs::write(dir.join("bad.json"), "not json").unwrap();
+        std::fs::write(
+            dir.join("v2.json"),
+            r#"{"version":2,"cwd":"","model":"m","saved_at":"2026-01-01T00:00:00+00:00","messages":[]}"#,
+        )
+        .unwrap();
+        let (conversations, unreadable) = list_conversations_in(&tmp.join("conversations.json"));
+        assert!(conversations.is_empty());
+        assert_eq!(unreadable, 2);
     }
 
     #[test]
