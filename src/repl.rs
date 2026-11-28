@@ -674,6 +674,7 @@ pub(crate) async fn run(config: Config) -> Result<()> {
     io.editor.set_commands(commands::for_cwd());
     // Before the first prompt too: a session-start hook's turn can be typed into.
     io.editor.set_image_dir(agent.workspace.scratch().map(Path::to_path_buf));
+    io.editor.set_dir(Some(cwd.clone()));
 
     if let Next::Run(job) = session_start_job(&agent, if resume_requested { "resume" } else { "startup" }) {
         drive(&mut agent, &mut io, job).await;
@@ -713,6 +714,7 @@ pub(crate) async fn run(config: Config) -> Result<()> {
                     let waiting_for_update = notice.is_none();
                     let mcp_news = agent.server.mcp.changed();
                     io.editor.set_image_dir(agent.workspace.scratch().map(Path::to_path_buf));
+                    io.editor.set_dir(Some(cwd.clone()));
                     let news = async move {
                         tokio::select! {
                             _ = mcp_news => {}
@@ -1017,6 +1019,7 @@ fn print_repl_help() {
     outln!();
     outln!("In a message:  write @path to send the file with it — relative or absolute,");
     outln!("               and a file outside the workspace comes into reach with it.");
+    outln!("               Tab after @ completes the path.");
     outln!("               A PNG, JPEG, GIF or WEBP goes as a picture, for a model that");
     outln!("               can see one; a model that cannot will say so.");
     outln!("At the prompt: up/down for history, Shift+Enter for another line,");

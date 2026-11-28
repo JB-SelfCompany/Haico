@@ -392,8 +392,10 @@ is answered with "Unknown command" instead of being sent to the model.
 ### In a message and at the keyboard
 
 - `@path` attaches a file to your message, so the model does not spend a round reading it.
-  Images (PNG, JPEG, GIF, WEBP) go as pictures to models that can see them.
-- **Shift+Enter** adds a line; **up/down** walk the input history.
+  Images (PNG, JPEG, GIF, WEBP) go as pictures to models that can see them. Typing `@`
+  opens a list of matching paths; **Tab** completes one.
+- **Shift+Enter** adds a line; **up/down** walk the input history, or the list above the box
+  while one is open.
 - While the model works, keep typing — **Enter** queues the message for the end of the turn,
   and **Esc** interrupts.
 - **Ctrl+O** unfolds what the transcript folded away: full tool output, whole diffs, reasoning.
