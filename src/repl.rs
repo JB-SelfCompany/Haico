@@ -906,6 +906,16 @@ fn command_for(name: &str) -> Option<Cmd> {
     })
 }
 
+/// The path `/add` or `/cd` was given, without the `@` it has when it was picked from the
+/// path suggestions: no directory is really called `@../dir/`. One that names no directory
+/// without it is passed on as typed.
+fn path_argument(rest: &str) -> &str {
+    match rest.strip_prefix('@') {
+        Some(path) if absolute_path(&crate::workspace::expand_home(path)).is_dir() => path,
+        _ => rest,
+    }
+}
+
 /// Whether `/name` reads as an attempt at a command rather than the start of a path:
 /// `/etc/hosts` and `/.config` are not, `/hepl` is.
 fn is_command_name(name: &str) -> bool {
@@ -947,9 +957,9 @@ async fn slash_command(agent: &mut Agent, io: &mut TerminalIo, cwd: &mut PathBuf
         Cmd::Auto => show_mode(agent, Some(Mode::Auto)),
         Cmd::Normal => show_mode(agent, Some(Mode::Normal)),
         Cmd::Mode => show_mode(agent, None),
-        Cmd::Add => add_to_workspace(agent, rest),
+        Cmd::Add => add_to_workspace(agent, path_argument(rest)),
         Cmd::Workspace => show_workspace(agent),
-        Cmd::Cd => change_directory(agent, io, cwd, rest).await,
+        Cmd::Cd => change_directory(agent, io, cwd, path_argument(rest)).await,
         Cmd::Init => return init(agent, cwd),
         Cmd::Tools => list_tools(agent),
         Cmd::Mcp => mcp_command(agent, io, cwd, rest).await,
@@ -1782,6 +1792,15 @@ mod tests {
         assert!(!is_command_name("etc/hosts"));
         assert!(!is_command_name(".config"));
         assert!(!is_command_name("C:\\temp"));
+    }
+
+    #[test]
+    fn a_path_argument_loses_the_at_sign_only_when_the_directory_exists() {
+        let dir = crate::testutil::TempDir::new("at-argument");
+        let shown = dir.path().display().to_string();
+        assert_eq!(path_argument(&format!("@{}", shown)), shown);
+        assert_eq!(path_argument(&shown), shown);
+        assert_eq!(path_argument("@nothing-here"), "@nothing-here");
     }
 
     #[test]
