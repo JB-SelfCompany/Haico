@@ -36,7 +36,8 @@ pub(crate) struct SavedSession {
 
 pub(crate) const SESSION_FORMAT_VERSION: u32 = 1;
 
-// Where this directory's session is kept.
+// Where this directory's session is kept. Since each conversation has a file of its own,
+// this is the one from before, still read, and its name without `.json` is their folder.
 //
 // Keyed by working directory, so each project resumes its own conversation. The directory
 // name is included for legibility when poking around, and a hash of the full path
@@ -101,6 +102,51 @@ fn adopt_legacy_session(cwd: &std::path::Path, path: &std::path::Path) {
     if legacy != path && legacy.exists() {
         let _ = fs::rename(&legacy, path);
     }
+}
+
+// One file per conversation, in a folder named like the directory's session file without
+// its extension. The session file from before stays where it is, and is read as one more
+// conversation.
+//
+// Named by the second it was started; a second one in the same second gets -2, -3, ...
+pub(crate) fn new_conversation_path_in(dir: &std::path::Path, now: chrono::DateTime<chrono::Local>) -> PathBuf {
+    let stamp = now.format("%Y%m%d-%H%M%S");
+    let mut path = dir.join(format!("{stamp}.json"));
+    let mut n = 1;
+    while path.exists() {
+        n += 1;
+        path = dir.join(format!("{stamp}-{n}.json"));
+    }
+    path
+}
+
+pub(crate) fn new_conversation_path() -> Option<PathBuf> {
+    Some(new_conversation_path_in(&session_file_path()?.with_extension(""), chrono::Local::now()))
+}
+
+// The conversations in the folder beside `legacy`, and `legacy` itself if it is there; none
+// are read.
+fn conversation_files_in(legacy: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(legacy.with_extension(""))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    if legacy.exists() {
+        paths.push(legacy.to_path_buf());
+    }
+    paths
+}
+
+pub(crate) fn conversation_files() -> Vec<PathBuf> {
+    session_file_path().map(|legacy| conversation_files_in(&legacy)).unwrap_or_default()
+}
+
+// The conversation saved last, by the file's own time rather than by reading every one.
+pub(crate) fn newest_conversation() -> Option<PathBuf> {
+    conversation_files().into_iter().max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
 }
 
 // Where the conversation proper starts. The system message is optional — a model can be
@@ -964,6 +1010,29 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
         assert_eq!(std::fs::read_to_string(&current).unwrap(), "new");
         let _ = std::fs::remove_file(&legacy);
         let _ = std::fs::remove_file(&current);
+    }
+
+    #[test]
+    fn conversation_files_are_the_folder_s_json_files_and_the_legacy_file() {
+        let tmp = TempDir::new("conversation-files");
+        let dir = tmp.subdir("proj");
+        let legacy = tmp.join("proj.json");
+        std::fs::write(dir.join("a.json"), "{}").unwrap();
+        std::fs::write(dir.join("a.json.tmp"), "").unwrap();
+        assert_eq!(conversation_files_in(&legacy), [dir.join("a.json")]);
+        std::fs::write(&legacy, "{}").unwrap();
+        assert_eq!(conversation_files_in(&legacy), [dir.join("a.json"), legacy]);
+    }
+
+    #[test]
+    fn two_conversations_in_one_second_get_different_names() {
+        let tmp = TempDir::new("conversations-names");
+        let t = chrono::Local::now();
+        let first = new_conversation_path_in(tmp.path(), t);
+        std::fs::write(&first, "{}").unwrap();
+        let second = new_conversation_path_in(tmp.path(), t);
+        assert_ne!(first, second);
+        assert!(second.to_string_lossy().ends_with("-2.json"));
     }
 
     #[test]

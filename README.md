@@ -52,6 +52,8 @@ It's designed primarily for efficient coding in Rust, but maybe used for other l
 - **Timers** – the model can remind itself later: once, every N seconds, or on a cron schedule.
 - **Sessions** – conversations are saved per directory and continued with `--resume`;
   `/compact` (or automatic compaction near the context limit) replaces the history with notes.
+  Each conversation has a file of its own, kept until you delete it: a hook's `session_id`
+  names it, and its `transcript_path` exists once the first turn is saved.
 - **Unattended runs** – `-p "task"` runs one task in auto mode and exits with a status code.
 - **Tool subsets** – `--tools read,grep,ls` offers the model only the tools you list.
 - **Tracing** – every model call recorded as JSON lines, for building training data.
