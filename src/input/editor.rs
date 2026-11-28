@@ -128,12 +128,24 @@ impl Editor {
     }
 
     // What the list offers for the word at the caret, with where the word starts and what it
-    // is: a command while the entry is nothing else, or a path after an `@`.
+    // is. A `/` at the start is a command while the entry is nothing else. Past the start it
+    // can only be a skill, and only in a message: a command takes none. There a name has to
+    // start with what was typed after the `/`, so that `/opt` or a bare `/` in a sentence is
+    // left alone. An `@` is a path.
     fn picks(&self) -> (usize, String, Vec<Pick>) {
         let Some((start, token)) = self.token() else { return (0, String::new(), Vec::new()) };
         let picks = if let Some(query) = token.strip_prefix('/') {
             if self.is_command() {
                 commands::suggest(&self.commands, query).into_iter().map(Pick::Command).collect()
+            } else if start > 0 && !query.is_empty() && !self.lines[0].trim_start().starts_with('/') {
+                commands::suggest(&self.commands, query)
+                    .into_iter()
+                    .filter(|s| {
+                        let name = &self.commands[s.index].name;
+                        name.starts_with(query) && commands::built_in_named(name).is_none()
+                    })
+                    .map(Pick::Command)
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -191,8 +203,13 @@ impl Editor {
     }
 
     // Put a picked command in the box, with a space after it when it takes arguments, so
-    // the next thing typed is the argument.
-    fn fill(&mut self, command: &Command) {
+    // the next thing typed is the argument. A skill picked past the start of the entry takes
+    // the place of what was typed of it, and always gets the space: the sentence goes on.
+    fn fill(&mut self, command: &Command, start: usize) {
+        if start > 0 {
+            self.replace_token(start, &format!("/{} ", command.name));
+            return;
+        }
         let space = if command.args == Args::None { "" } else { " " };
         self.lines = vec![format!("/{}{}", command.name, space)];
         self.row = 0;
@@ -201,7 +218,7 @@ impl Editor {
 
     // The keys the list takes while it is open. `None` lets the key through to the editor.
     fn suggestion_key(&mut self, key: &KeyEvent) -> Option<Option<Input>> {
-        let (start, _, picks) = self.picks();
+        let (start, token, picks) = self.picks();
         if picks.is_empty() {
             return None;
         }
@@ -215,19 +232,23 @@ impl Editor {
             KeyCode::Tab => match pick {
                 Pick::Command(suggestion) => {
                     let command = self.commands[suggestion.index].clone();
-                    self.fill(&command);
+                    self.fill(&command, start);
                 }
                 Pick::Path(path) => self.fill_path(&path, start),
             },
             KeyCode::Esc => self.dismissed = Some(self.lines[0].clone()),
             // A command that cannot run bare goes into the box to be finished; any other
-            // runs, as though its whole name had been typed. A path is only completed by Tab:
-            // Enter sends the entry as it stands.
+            // runs, as though its whole name had been typed. A skill past the start of the
+            // entry is filled in, and the entry sent once it is typed in full. A path is only
+            // completed by Tab: Enter sends the entry as it stands.
             KeyCode::Enter if !modified => {
                 let Pick::Command(suggestion) = pick else { return None };
                 let command = self.commands[suggestion.index].clone();
-                if command.args == Args::Required {
-                    self.fill(&command);
+                if start > 0 && token == format!("/{}", command.name) {
+                    return None;
+                }
+                if command.args == Args::Required || start > 0 {
+                    self.fill(&command, start);
                 } else {
                     let text = format!("/{}", command.name);
                     self.remember(&text);

@@ -2692,7 +2692,9 @@ async fn after_round(agent: &mut Agent, tx: &EventSink, link: &TurnLink, guard: 
     // the other would be the harder thing to explain.
     for text in link.take_queued() {
         let _ = tx.send(Notice::QueuedSent(text.clone()).into());
-        let content = attach_mentions(agent, &text, tx).await;
+        // Its skills as well, as at the prompt (`repl::with_inline_skills`).
+        let sent = skills::expand_inline(&skills::roots_for_cwd(), &text).unwrap_or_else(|| text.clone());
+        let content = attach_mentions(agent, &sent, tx).await;
         agent.messages.push(json!({"role": "user", "content": content}));
     }
     // Timers that came due while this round ran join at the same boundary and for the same

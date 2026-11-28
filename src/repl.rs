@@ -922,10 +922,15 @@ fn is_command_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
+/// The message, with the instructions of any skill named mid-line appended.
+fn with_inline_skills(input: &str) -> String {
+    skills::expand_inline(&skills::roots_for_cwd(), input).unwrap_or_else(|| input.to_string())
+}
+
 /// One line typed at the prompt: a built-in, a skill, or a message for the model.
 async fn slash_command(agent: &mut Agent, io: &mut TerminalIo, cwd: &mut PathBuf, input: &str) -> Next {
     let Some(command) = input.strip_prefix('/') else {
-        return Next::Run(Job::turn(input));
+        return Next::Run(Job::turn(with_inline_skills(input)));
     };
     let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
     let rest = rest.trim();
@@ -1032,6 +1037,8 @@ fn print_repl_help() {
     outln!("               @dir sends the directory's listing; Tab completes the path.");
     outln!("               A PNG, JPEG, GIF or WEBP goes as a picture, for a model that");
     outln!("               can see one; a model that cannot will say so.");
+    outln!("               /skill later in a message adds that skill's instructions,");
+    outln!("               unless the message starts with a /command.");
     outln!("At the prompt: up/down for history, Shift+Enter for another line,");
     outln!("               Ctrl+V or Shift+Insert to paste, Alt+V to paste a picture");
     outln!("               (it stands in the line as [Image-0001] until it is sent),");

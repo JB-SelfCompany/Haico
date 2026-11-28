@@ -1052,6 +1052,63 @@ mod tests {
         assert_eq!(editor.lines, ["first!".to_string(), "see @sr".to_string()]);
     }
 
+    fn with_review_skill() -> Editor {
+        let mut editor = Editor::new(Vec::new());
+        let mut commands = commands::available(&[]);
+        commands.push(Command { name: "review".into(), aliases: &[], args: Args::Optional, about: "x".into() });
+        editor.set_commands(commands);
+        editor
+    }
+
+    #[test]
+    fn a_slash_mid_line_offers_skills_only_and_enter_fills_it() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "fix it /re");
+        let rows = listed(&editor);
+        assert!(rows.iter().any(|r| r.contains("/review")), "{:?}", rows);
+        assert!(!rows.iter().any(|r| r.contains("/reset") || r.contains("/clear")), "{:?}", rows);
+        assert_eq!(submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE))), None);
+        assert_eq!(editor.lines, vec!["fix it /review ".to_string()]);
+    }
+
+    #[test]
+    fn enter_on_a_skill_typed_in_full_mid_line_sends_the_entry() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "please /review");
+        assert!(!listed(&editor).is_empty());
+        let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(sent.as_deref(), Some("please /review"));
+    }
+
+    #[test]
+    fn a_slash_that_cannot_start_a_skill_leaves_enter_alone() {
+        for typed in ["/cd /", "see /", "/add /vie", "files under /vie", "/review fix /rev", " /cd /rev"] {
+            let mut editor = with_review_skill();
+            type_text(&mut editor, typed);
+            let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+            assert_eq!(sent.as_deref(), Some(typed));
+        }
+    }
+
+    #[test]
+    fn a_slash_mid_line_keeps_cyrillic_before_it() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "проверь /rev");
+        editor.key(press(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(editor.lines, vec!["проверь /review ".to_string()]);
+    }
+
+    #[test]
+    fn a_skill_filled_in_before_more_text_gets_no_second_space() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "fix /re it");
+        for _ in 0..3 {
+            editor.key(press(KeyCode::Left, KeyModifiers::NONE));
+        }
+        editor.key(press(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(editor.lines, vec!["fix /review it".to_string()]);
+    }
+
     #[test]
     fn a_command_that_needs_an_argument_is_put_in_the_box_instead() {
         let mut editor = with_commands(Vec::new());
